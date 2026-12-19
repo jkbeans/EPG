@@ -1,0 +1,210 @@
+name: Update EPG Files
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Update feeds, or initialize two-version retention without changing current feeds
+        type: choice
+        options: [update, initialize]
+        default: update
+      previous_commit:
+        description: For initialization only, the full commit SHA containing the previous feed output
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: epg-publication
+  cancel-in-progress: false
+
+jobs:
+  update-epgs:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout latest published snapshot
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Validate and publish current plus previous output
+        shell: bash
+        env:
+          PUBLISH_MODE: ${{ inputs.mode || 'update' }}
+          PREVIOUS_COMMIT: ${{ inputs.previous_commit }}
+          URL_1: ${{ secrets.EPG_URL_1 }}
+          URL_2: ${{ secrets.EPG_URL_2 }}
+          FILE_1: ${{ secrets.EPG_FILE_1 }}
+          FILE_2: ${{ secrets.EPG_FILE_2 }}
+        run: |
+          set -euo pipefail
+          expected_head=$(git rev-parse HEAD)
+          export EXPECTED_HEAD="$expected_head"
+          python3 - <<'PY'
+          import gzip
+          import os
+          import pathlib
+          import re
+          import shutil
+          import subprocess
+          import tempfile
+          import time
+          import urllib.request
+          import xml.etree.ElementTree as ET
+
+          names = ('eu-8k-epg.gz', 'us-world-8k-epg.gz', 'strong.xml.gz')
+          mode = os.environ['PUBLISH_MODE']
+          limit = 95 * 1024 * 1024
+
+          def validate(path):
+              with gzip.open(path, 'rb') as stream:
+                  root = None
+                  depth = 0
+                  for event, element in ET.iterparse(stream, events=('start', 'end')):
+                      if event == 'start':
+                          depth += 1
+                          if root is None:
+                              root = element
+                              if root.tag != 'tv':
+                                  raise ValueError('Expected an XMLTV tv root')
+                      else:
+                          if depth == 2:
+                              root.remove(element)
+                          depth -= 1
+                  if root is None:
+                      raise ValueError('Empty XMLTV document')
+              if not 0 < path.stat().st_size <= limit:
+                  raise ValueError('Feed exceeds the publishing size limit')
+
+          def same_payload(a, b):
+              with gzip.open(a, 'rb') as left, gzip.open(b, 'rb') as right:
+                  while True:
+                      first, second = left.read(1048576), right.read(1048576)
+                      if first != second:
+                          return False
+                      if not first:
+                          return True
+
+          def merge(folder, source_names):
+              with (folder / 'strong.xml.gz').open('wb') as raw:
+                  with gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0) as output:
+                      output.write(b'<?xml version="1.0" encoding="UTF-8"?>\n<tv generator-info-name="Strong EPG" generator-info-url="https://github.com/SubTek/EPG">\n')
+                      # XMLTV requires channel definitions before programme entries.
+                      for wanted in ('channel', 'programme'):
+                          for name in source_names:
+                              with gzip.open(folder / name, 'rb') as source:
+                                  root = None
+                                  depth = 0
+                                  for event, element in ET.iterparse(source, events=('start', 'end')):
+                                      if event == 'start':
+                                          depth += 1
+                                          if root is None:
+                                              root = element
+                                      else:
+                                          if depth == 2:
+                                              if element.tag == wanted:
+                                                  output.write(ET.tostring(element, encoding='utf-8'))
+                                              root.remove(element)
+                                          depth -= 1
+                      output.write(b'\n</tv>\n')
+              validate(folder / 'strong.xml.gz')
+
+          def download(url, destination):
+              if not url.startswith('https://'):
+                  raise ValueError('Feed sources must use HTTPS')
+              for attempt in range(3):
+                  try:
+                      request = urllib.request.Request(url, headers={'User-Agent': 'EPG-Updater'})
+                      with urllib.request.urlopen(request, timeout=60) as response, destination.open('wb') as output:
+                          if not response.geturl().startswith('https://'):
+                              raise ValueError('Feed source redirected away from HTTPS')
+                          total = 0
+                          while chunk := response.read(1048576):
+                              total += len(chunk)
+                              if total > limit:
+                                  raise ValueError('Downloaded feed exceeds size limit')
+                              output.write(chunk)
+                      validate(destination)
+                      return
+                  except Exception:
+                      if attempt == 2:
+                          raise RuntimeError('Feed download or XMLTV validation failed') from None
+                      time.sleep(5)
+
+          with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as temporary:
+              temporary = pathlib.Path(temporary)
+              previous = temporary / 'previous'
+              previous.mkdir()
+              for name in names[:2]:
+                  validate(pathlib.Path(name))
+
+              if mode == 'initialize':
+                  if pathlib.Path('previous').exists():
+                      raise ValueError('Retention is already initialized; use update mode')
+                  ref = os.environ.get('PREVIOUS_COMMIT', '')
+                  if not re.fullmatch(r'[0-9a-f]{40}', ref):
+                      raise ValueError('Initialization requires a full previous commit SHA')
+                  subprocess.run(['git', 'fetch', '--no-tags', '--depth=1', 'origin', ref], check=True)
+                  for name in names[:2]:
+                      with (previous / name).open('wb') as output:
+                          subprocess.run(['git', 'show', f'{ref}:{name}'], stdout=output, check=True)
+                      validate(previous / name)
+                  merge(previous, names[:2])
+                  candidate = temporary / 'current'
+                  candidate.mkdir()
+                  for name in names[:2]:
+                      shutil.copy2(name, candidate / name)
+                  merge(candidate, names[:2])
+                  shutil.copy2(candidate / 'strong.xml.gz', 'strong.xml.gz')
+              elif mode == 'update':
+                  for name in names:
+                      validate(pathlib.Path(name))
+                  source_names = (os.environ['FILE_1'], os.environ['FILE_2'])
+                  if set(source_names) != set(names[:2]):
+                      raise ValueError('Source filenames must match the existing two feed URLs')
+                  candidate = temporary / 'current'
+                  candidate.mkdir()
+                  for name, key in zip(source_names, ('URL_1', 'URL_2')):
+                      download(os.environ[key], candidate / name)
+                  merge(candidate, names[:2])
+                  if all(same_payload(candidate / name, pathlib.Path(name)) for name in names):
+                      print('Feed contents are unchanged; keeping both existing versions.')
+                      raise SystemExit(0)
+                  for name in names:
+                      shutil.copy2(name, previous / name)
+                  for name in names:
+                      shutil.copy2(candidate / name, name)
+              else:
+                  raise ValueError('Unknown publication mode')
+
+              pathlib.Path('previous').mkdir(exist_ok=True)
+              for name in names:
+                  shutil.copy2(previous / name, pathlib.Path('previous') / name)
+              pathlib.Path('README.md').write_text(
+                  '# EPG feeds\n\n'
+                  'The current feeds remain at their original URLs:\n\n'
+                  + ''.join(f'- [{name}](https://raw.githubusercontent.com/SubTek/EPG/main/{name})\n' for name in names)
+                  + '\nThe previous published output is available under [previous/](previous/), using the same filenames.\n\n'
+                  'Only the current and previous feed outputs are retained. The daily workflow validates gzip and XMLTV before publication, '
+                  'then replaces main with a single snapshot commit to prevent generated feed history from accumulating. '
+                  'Unchanged feed contents do not rotate the previous output.\n', encoding='utf-8')
+          PY
+
+          git add -- eu-8k-epg.gz us-world-8k-epg.gz strong.xml.gz previous README.md
+          if git diff --cached --quiet; then
+            echo "Nothing to publish."
+            exit 0
+          fi
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          tree=$(git write-tree)
+          # No parent: only this tree's current and previous outputs remain reachable.
+          snapshot=$(git commit-tree "$tree" -m "Publish current and previous EPG outputs")
+          git push --force-with-lease="refs/heads/main:$expected_head" origin "$snapshot:refs/heads/main"
