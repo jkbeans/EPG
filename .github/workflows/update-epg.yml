@@ -61,7 +61,7 @@ jobs:
 
           names = ('eu-8k-epg.gz', 'us-world-8k-epg.gz', 'strong.xml.gz')
           mode = os.environ['PUBLISH_MODE']
-          limit = 99 * 1024 * 1024
+          limit = 100 * 1024 * 1024
 
           def validate(path):
               with gzip.open(path, 'rb') as stream:
