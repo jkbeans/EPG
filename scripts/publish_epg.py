@@ -109,9 +109,17 @@ def download(url: str, destination: pathlib.Path) -> None:
     if not url.startswith("https://"):
         raise ValueError("Feed sources must use HTTPS")
     last_error: Exception | None = None
-    for attempt in range(3):
+    user_agents = (
+        "EPG-Updater",
+        "Mozilla/5.0 (compatible; EPG-Updater/1.0)",
+        "Mozilla/5.0",
+    )
+    for attempt in range(5):
         try:
-            request = urllib.request.Request(url, headers={"User-Agent": "EPG-Updater"})
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": user_agents[min(attempt, len(user_agents) - 1)]},
+            )
             with urllib.request.urlopen(request, timeout=180) as response, destination.open("wb") as output:
                 if not response.geturl().startswith("https://"):
                     raise ValueError("Feed source redirected away from HTTPS")
@@ -125,10 +133,10 @@ def download(url: str, destination: pathlib.Path) -> None:
             return
         except Exception as error:  # noqa: BLE001 - retry any download/validation failure
             last_error = error
-            if attempt == 2:
+            if attempt == 4:
                 raise RuntimeError("Feed download or XMLTV validation failed") from last_error
             print(f"{destination.name}: attempt {attempt + 1} failed: {type(error).__name__}: {error}", file=sys.stderr)
-            time.sleep(5)
+            time.sleep(10 * (attempt + 1))
 
 
 def main() -> int:
