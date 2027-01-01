@@ -95,8 +95,13 @@ def merge(folder: pathlib.Path, source_names: tuple[str, ...]) -> None:
     validate_gzip_xmltv(gz_path)
 
     xml_path = folder / COMBINED_XML
+    written = 0
     with gzip.open(gz_path, "rb") as source, xml_path.open("wb") as output:
-        shutil.copyfileobj(source, output, length=1024 * 1024)
+        while chunk := source.read(1024 * 1024):
+            written += len(chunk)
+            if written > LIMIT:
+                raise ValueError(f"{COMBINED_XML}: uncompressed feed exceeds the 2 GiB release asset limit")
+            output.write(chunk)
     validate_xmltv(xml_path)
 
 

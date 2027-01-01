@@ -11,6 +11,7 @@ on:
     paths:
       - .github/workflows/update-epg.yml
       - scripts/publish_epg.py
+      - scripts/publish_release.py
 
 permissions:
   contents: write
@@ -23,15 +24,17 @@ jobs:
   update-epgs:
     if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
           fetch-depth: 1
+          sparse-checkout-cone-mode: false
           sparse-checkout: |
-            .github
-            scripts
+            .github/workflows/update-epg.yml
+            scripts/publish_epg.py
+            scripts/publish_release.py
             README.md
 
       - name: Generate feed assets
@@ -46,24 +49,8 @@ jobs:
       - name: Publish assets to the latest release
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           EPG_OUTPUT_DIR: ${{ runner.temp }}/epg-out
-        run: |
-          set -euo pipefail
-          tag=latest
-          notes=$'Daily XMLTV feeds. Assets are replaced in place so these download URLs stay stable:\n\n'
-          notes+=$'* https://github.com/jkbeans/EPG/releases/download/latest/strong.xml.gz\n'
-          notes+=$'* https://github.com/jkbeans/EPG/releases/download/latest/strong.xml\n'
-          notes+=$'* https://github.com/jkbeans/EPG/releases/download/latest/eu-8k-epg.gz\n'
-          notes+=$'* https://github.com/jkbeans/EPG/releases/download/latest/us-world-8k-epg.gz\n'
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release edit "$tag" --title "Latest EPG feeds" --notes "$notes" --latest
-          else
-            gh release create "$tag" --title "Latest EPG feeds" --notes "$notes" --target "${GITHUB_SHA}" --latest
-          fi
-          gh release upload "$tag" \
-            "$EPG_OUTPUT_DIR/eu-8k-epg.gz" \
-            "$EPG_OUTPUT_DIR/us-world-8k-epg.gz" \
-            "$EPG_OUTPUT_DIR/strong.xml.gz" \
-            "$EPG_OUTPUT_DIR/strong.xml" \
-            --clobber
-          gh release view "$tag" --json assets --jq '.assets[] | "\(.name)\t\(.size)"'
+          EPG_RELEASE_TAG: latest
+          EPG_BACKUP_TAG: latest-previous
+        run: python3 scripts/publish_release.py
