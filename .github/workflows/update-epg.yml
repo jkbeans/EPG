@@ -7,7 +7,6 @@ on:
   push:
     branches:
       - main
-      - cursor/publish-epg-releases-a933
     paths:
       - .github/workflows/update-epg.yml
       - scripts/publish_epg.py
