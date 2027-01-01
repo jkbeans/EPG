@@ -127,6 +127,7 @@ def download(url: str, destination: pathlib.Path) -> None:
             last_error = error
             if attempt == 2:
                 raise RuntimeError("Feed download or XMLTV validation failed") from last_error
+            print(f"{destination.name}: attempt {attempt + 1} failed: {type(error).__name__}: {error}", file=sys.stderr)
             time.sleep(5)
 
 
