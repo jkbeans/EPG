@@ -139,6 +139,24 @@ def download(url: str, destination: pathlib.Path) -> None:
             time.sleep(10 * (attempt + 1))
 
 
+def download_current_release(output_dir: pathlib.Path) -> None:
+    base = "https://github.com/jkbeans/EPG/releases/download/latest"
+    for name in ASSET_NAMES:
+        destination = output_dir / name
+        request = urllib.request.Request(
+            f"{base}/{name}",
+            headers={"User-Agent": "EPG-Updater"},
+        )
+        with urllib.request.urlopen(request, timeout=180) as response, destination.open("wb") as output:
+            if not response.geturl().startswith("https://"):
+                raise ValueError("Current release download redirected away from HTTPS")
+            shutil.copyfileobj(response, output, length=1024 * 1024)
+        if name.endswith(".gz"):
+            validate_gzip_xmltv(destination)
+        else:
+            validate_xmltv(destination)
+
+
 def main() -> int:
     output_dir = pathlib.Path(os.environ.get("EPG_OUTPUT_DIR", "dist")).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -147,13 +165,17 @@ def main() -> int:
     if set(source_names) != set(SOURCE_NAMES):
         raise ValueError("Source filenames must match the existing two feed URLs")
 
-    for name, key in zip(source_names, ("URL_1", "URL_2")):
-        url = os.environ.get(key, "")
-        if not url:
-            raise ValueError(f"Missing {key}")
-        download(url, output_dir / name)
-
-    merge(output_dir, SOURCE_NAMES)
+    try:
+        for name, key in zip(source_names, ("URL_1", "URL_2")):
+            url = os.environ.get(key, "")
+            if not url:
+                raise ValueError(f"Missing {key}")
+            download(url, output_dir / name)
+        merge(output_dir, SOURCE_NAMES)
+    except Exception as error:  # noqa: BLE001 - keep the last good release publishable
+        print(f"Source generation failed: {error}", file=sys.stderr)
+        print("Falling back to the current latest release assets.", file=sys.stderr)
+        download_current_release(output_dir)
 
     for name in ASSET_NAMES:
         path = output_dir / name
